@@ -1,0 +1,349 @@
+name: VPC Migration - Golden VPC to New Module
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to migrate'
+        required: true
+        type: choice
+        options:
+          - test
+          - dev
+          - staging
+          - prod
+      dry_run:
+        description: 'Dry run (no state changes)'
+        required: true
+        type: boolean
+        default: true
+      skip_nat_check:
+        description: 'Skip NAT Gateway validation (DANGEROUS)'
+        required: false
+        type: boolean
+        default: false
+
+env:
+  TF_VERSION: '1.6.0'
+  AWS_REGION: 'us-east-1'
+
+permissions:
+  id-token: write
+  contents: read
+  issues: write
+
+jobs:
+  pre-migration-checks:
+    name: Pre-Migration Validation
+    runs-on: ubuntu-latest
+    outputs:
+      has_nat_gateways: ${{ steps.nat-check.outputs.has_nat }}
+      vpc_count: ${{ steps.vpc-check.outputs.count }}
+      proceed: ${{ steps.decision.outputs.proceed }}
+    
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout Migration Scripts
+        run: |
+          git fetch origin migration-scripts
+          git checkout origin/migration-scripts -- scripts/
+          chmod +x scripts/migrate_*.sh
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets[format('AWS_ROLE_{0}', inputs.environment)] }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Check for NAT Gateways
+        id: nat-check
+        run: |
+          chmod +x infrastructure/scripts/check-nat-gateways.sh
+          infrastructure/scripts/check-nat-gateways.sh ${{ inputs.environment }}
+
+      - name: Check VPC Configuration
+        id: vpc-check
+        run: |
+          chmod +x infrastructure/scripts/check-vpc-config.sh
+          infrastructure/scripts/check-vpc-config.sh ${{ inputs.environment }}
+
+      - name: Backup Current State
+        run: |
+          chmod +x infrastructure/scripts/backup-state.sh
+          infrastructure/scripts/backup-state.sh ${{ inputs.environment }} migration-pre
+        env:
+          BACKUP_BUCKET: ${{ secrets.TERRAFORM_BACKUP_BUCKET }}
+
+      - name: Generate Migration Report
+        run: |
+          chmod +x infrastructure/scripts/migration-report.sh
+          infrastructure/scripts/migration-report.sh ${{ inputs.environment }} > migration-report.md
+
+      - name: Upload Migration Report
+        uses: actions/upload-artifact@v3
+        with:
+          name: migration-report-${{ inputs.environment }}
+          path: migration-report.md
+
+      - name: Decision Gate
+        id: decision
+        run: |
+          if [[ "${{ steps.nat-check.outputs.has_nat }}" == "true" && "${{ inputs.skip_nat_check }}" == "false" ]]; then
+            echo "❌ NAT Gateways detected. Migration script will not work!"
+            echo "proceed=false" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+          echo "✅ Pre-checks passed"
+          echo "proceed=true" >> $GITHUB_OUTPUT
+
+  migration-approval:
+    name: Migration Approval Required
+    runs-on: ubuntu-latest
+    needs: [pre-migration-checks]
+    if: needs.pre-migration-checks.outputs.proceed == 'true'
+    environment:
+      name: migration-${{ inputs.environment }}
+    steps:
+      - name: Approval Gate
+        run: |
+          echo "🚦 Manual approval required for ${{ inputs.environment }} migration"
+          echo "NAT Gateways: ${{ needs.pre-migration-checks.outputs.has_nat_gateways }}"
+          echo "VPC Count: ${{ needs.pre-migration-checks.outputs.vpc_count }}"
+
+  execute-migration:
+    name: Execute Migration
+    runs-on: ubuntu-latest
+    needs: [pre-migration-checks, migration-approval]
+    if: always() && needs.migration-approval.result == 'success'
+    
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Checkout Migration Scripts
+        run: |
+          git fetch origin migration-scripts
+          git checkout origin/migration-scripts -- scripts/
+          chmod +x scripts/migrate_*.sh
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets[format('AWS_ROLE_{0}', inputs.environment)] }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init (Old Module)
+        run: |
+          terraform init \
+            -backend-config="environments/${{ inputs.environment }}/backend.hcl"
+        working-directory: infrastructure/terraform
+
+      - name: Backup State Before Migration
+        id: backup
+        run: |
+          chmod +x infrastructure/scripts/backup-state.sh
+          infrastructure/scripts/backup-state.sh ${{ inputs.environment }} migration-before
+        env:
+          BACKUP_BUCKET: ${{ secrets.TERRAFORM_BACKUP_BUCKET }}
+
+      - name: Export Current State
+        run: |
+          terraform state pull > state-before-migration.json
+        working-directory: infrastructure/terraform
+
+      - name: Run Migration Script
+        id: migrate
+        run: |
+          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
+            echo "🔍 DRY RUN MODE - No state changes will be made"
+            export DRY_RUN=true
+          fi
+          
+          # Detect OS and architecture
+          OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+          ARCH=$(uname -m)
+          
+          if [[ "$ARCH" == "x86_64" ]]; then
+            ARCH="amd64"
+          elif [[ "$ARCH" == "aarch64" ]]; then
+            ARCH="arm64"
+          fi
+          
+          SCRIPT="scripts/migrate_${OS}_${ARCH}.sh"
+          
+          if [[ ! -f "$SCRIPT" ]]; then
+            echo "❌ Migration script not found: $SCRIPT"
+            exit 1
+          fi
+          
+          echo "Running migration script: $SCRIPT"
+          cd infrastructure/terraform
+          ../../$SCRIPT 2>&1 | tee migration-output.log
+        continue-on-error: true
+
+      - name: Capture Migration Output
+        if: always()
+        run: |
+          echo "Migration output captured in artifact"
+        working-directory: infrastructure/terraform
+
+      - name: Update Module Source
+        if: steps.migrate.outcome == 'success' && inputs.dry_run == false
+        run: |
+          # Update main.tf to use new module version
+          chmod +x infrastructure/scripts/update-module-source.sh
+          infrastructure/scripts/update-module-source.sh ${{ inputs.environment }}
+
+      - name: Terraform Init (New Module)
+        if: steps.migrate.outcome == 'success'
+        run: |
+          terraform init -upgrade \
+            -backend-config="environments/${{ inputs.environment }}/backend.hcl"
+        working-directory: infrastructure/terraform
+
+      - name: Terraform Plan (Post-Migration)
+        id: plan
+        if: steps.migrate.outcome == 'success'
+        run: |
+          terraform plan \
+            -var-file="environments/${{ inputs.environment }}/terraform.tfvars" \
+            -out=post-migration.tfplan \
+            -detailed-exitcode \
+            -no-color 2>&1 | tee plan-output.log
+        working-directory: infrastructure/terraform
+        continue-on-error: true
+
+      - name: Analyze Post-Migration Plan
+        id: analyze
+        if: steps.migrate.outcome == 'success'
+        run: |
+          chmod +x infrastructure/scripts/analyze-migration-plan.sh
+          infrastructure/scripts/analyze-migration-plan.sh
+        working-directory: infrastructure/terraform
+
+      - name: Upload Migration Artifacts
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: migration-artifacts-${{ inputs.environment }}
+          path: |
+            infrastructure/terraform/state-before-migration.json
+            infrastructure/terraform/migration-output.log
+            infrastructure/terraform/plan-output.log
+            infrastructure/terraform/post-migration.tfplan
+          retention-days: 90
+
+      - name: Create Migration Summary
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            
+            let migrationLog = '';
+            try {
+              migrationLog = fs.readFileSync('infrastructure/terraform/migration-output.log', 'utf8');
+            } catch (e) {
+              migrationLog = 'Migration log not available';
+            }
+            
+            let planOutput = '';
+            try {
+              planOutput = fs.readFileSync('infrastructure/terraform/plan-output.log', 'utf8');
+            } catch (e) {
+              planOutput = 'Plan output not available';
+            }
+            
+            const body = `## VPC Migration Summary - ${context.payload.inputs.environment}
+            
+            **Dry Run:** ${context.payload.inputs.dry_run}
+            **Triggered by:** @${context.actor}
+            **Run ID:** ${context.runId}
+            
+            ### Migration Status
+            - Migration Script: ${{ steps.migrate.outcome }}
+            - Post-Migration Plan: ${{ steps.plan.outcome }}
+            - Analysis: ${{ steps.analyze.outcome }}
+            
+            ### ⚠️ Critical Checks
+            - NAT Gateways: ${{ needs.pre-migration-checks.outputs.has_nat_gateways }}
+            - VPC Count: ${{ needs.pre-migration-checks.outputs.vpc_count }}
+            
+            <details><summary>Migration Script Output</summary>
+            
+            \`\`\`
+            ${migrationLog.substring(0, 50000)}
+            \`\`\`
+            
+            </details>
+            
+            <details><summary>Post-Migration Plan</summary>
+            
+            \`\`\`
+            ${planOutput.substring(0, 50000)}
+            \`\`\`
+            
+            </details>
+            
+            ### Next Steps
+            ${context.payload.inputs.dry_run ? 
+              '1. Review the plan output carefully\n2. Re-run with dry_run=false if plan looks correct' : 
+              '1. Review the plan output\n2. If plan shows ZERO destructions, run terraform apply\n3. If plan shows destructions, ROLLBACK IMMEDIATELY'}
+            
+            **State Backup ID:** ${{ steps.backup.outputs.backup_id }}
+            
+            [View Full Run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`;
+            
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `VPC Migration ${context.payload.inputs.dry_run ? 'Dry Run' : 'Execution'} - ${context.payload.inputs.environment}`,
+              body: body,
+              labels: ['vpc-migration', context.payload.inputs.environment]
+            });
+
+  post-migration-validation:
+    name: Post-Migration Validation
+    runs-on: ubuntu-latest
+    needs: [execute-migration]
+    if: needs.execute-migration.result == 'success' && inputs.dry_run == false
+    
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets[format('AWS_ROLE_{0}', inputs.environment)] }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run Connectivity Tests
+        run: |
+          chmod +x infrastructure/scripts/test-vpc-connectivity.sh
+          infrastructure/scripts/test-vpc-connectivity.sh ${{ inputs.environment }}
+
+      - name: Run Regression Tests
+        run: |
+          chmod +x infrastructure/scripts/regression-tests.sh
+          infrastructure/scripts/regression-tests.sh ${{ inputs.environment }}
+
+      - name: Validate Security Groups
+        run: |
+          chmod +x infrastructure/scripts/validate-security-groups.sh
+          infrastructure/scripts/validate-security-groups.sh ${{ inputs.environment }}
+
+      - name: Check Application Health
+        run: |
+          chmod +x infrastructure/scripts/check-app-health.sh
+          infrastructure/scripts/check-app-health.sh ${{ inputs.environment }}
+

@@ -1,0 +1,168 @@
+name: Terraform Plan
+
+on:
+  pull_request:
+    paths:
+      - 'infrastructure/terraform/**'
+      - '.github/workflows/terraform-*.yml'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to plan'
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+
+env:
+  TF_VERSION: '1.6.0'
+  AWS_REGION: 'us-east-1'
+
+permissions:
+  id-token: write   # Required for OIDC
+  contents: read
+  pull-requests: write
+
+jobs:
+  terraform-plan:
+    name: Plan ${{ matrix.environment }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        environment: [dev, staging, prod]
+      fail-fast: false
+    
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets[format('AWS_ROLE_{0}', matrix.environment)] }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GH-Actions-Terraform-Plan
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Format Check
+        id: fmt
+        run: terraform fmt -check -recursive
+        continue-on-error: true
+        working-directory: infrastructure/terraform
+
+      - name: Terraform Init
+        id: init
+        run: |
+          terraform init \
+            -backend-config="environments/${{ matrix.environment }}/backend.hcl" \
+            -upgrade
+        working-directory: infrastructure/terraform
+
+      - name: Terraform Validate
+        id: validate
+        run: terraform validate -no-color
+        working-directory: infrastructure/terraform
+
+      - name: Run Security Scan (Checkov)
+        id: checkov
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: infrastructure/terraform
+          framework: terraform
+          soft_fail: true
+          output_format: cli,sarif
+          download_external_modules: true
+
+      - name: Run Security Scan (tfsec)
+        id: tfsec
+        uses: aquasecurity/tfsec-action@v1.0.3
+        with:
+          working_directory: infrastructure/terraform
+          soft_fail: true
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          terraform plan \
+            -var-file="environments/${{ matrix.environment }}/terraform.tfvars" \
+            -out=tfplan-${{ matrix.environment }}.binary \
+            -no-color
+        working-directory: infrastructure/terraform
+        continue-on-error: true
+
+      - name: Convert Plan to JSON
+        id: plan-json
+        if: steps.plan.outcome == 'success'
+        run: |
+          terraform show -json tfplan-${{ matrix.environment }}.binary > tfplan-${{ matrix.environment }}.json
+        working-directory: infrastructure/terraform
+
+      - name: Analyze Plan for Destructive Changes
+        id: analyze
+        if: steps.plan.outcome == 'success'
+        run: |
+          chmod +x ../scripts/analyze-plan.sh
+          ../scripts/analyze-plan.sh tfplan-${{ matrix.environment }}.json
+        working-directory: infrastructure/terraform
+
+      - name: Upload Plan Artifact
+        if: steps.plan.outcome == 'success'
+        uses: actions/upload-artifact@v3
+        with:
+          name: tfplan-${{ matrix.environment }}
+          path: |
+            infrastructure/terraform/tfplan-${{ matrix.environment }}.binary
+            infrastructure/terraform/tfplan-${{ matrix.environment }}.json
+          retention-days: 30
+
+      - name: Comment PR with Plan
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const environment = '${{ matrix.environment }}';
+            
+            // Read plan output
+            const planOutput = `${{ steps.plan.outputs.stdout }}`;
+            
+            // Create comment body
+            const output = `#### Terraform Plan for \`${environment}\` 🌍
+            
+            #### Format Check 🖌 \`${{ steps.fmt.outcome }}\`
+            #### Initialization ⚙️ \`${{ steps.init.outcome }}\`
+            #### Validation 🤖 \`${{ steps.validate.outcome }}\`
+            #### Security Scan 🔒 \`${{ steps.checkov.outcome }}\` / \`${{ steps.tfsec.outcome }}\`
+            #### Plan 📖 \`${{ steps.plan.outcome }}\`
+            
+            <details><summary>Show Plan</summary>
+            
+            \`\`\`terraform
+            ${planOutput}
+            \`\`\`
+            
+            </details>
+            
+            **Analysis Result:** ${{ steps.analyze.outcome }}
+            
+            *Pusher: @${{ github.actor }}, Action: \`${{ github.event_name }}\`, Workflow: \`${{ github.workflow }}\`*`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: output
+            });
+
+      - name: Plan Status Check
+        if: steps.plan.outcome == 'failure'
+        run: exit 1
+

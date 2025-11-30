@@ -1,0 +1,138 @@
+name: Terraform Apply
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      auto_approve:
+        description: 'Auto approve (dev/staging only)'
+        required: false
+        type: boolean
+        default: false
+
+env:
+  TF_VERSION: '1.6.0'
+  AWS_REGION: 'us-east-1'
+
+permissions:
+  id-token: write
+  contents: read
+  issues: write
+
+jobs:
+  approval:
+    name: Manual Approval
+    runs-on: ubuntu-latest
+    if: ${{ inputs.environment == 'prod' || inputs.auto_approve == false }}
+    environment:
+      name: ${{ inputs.environment }}
+    steps:
+      - name: Approval Required
+        run: echo "Manual approval required for ${{ inputs.environment }}"
+
+  terraform-apply:
+    name: Apply to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    needs: [approval]
+    if: always() && (needs.approval.result == 'success' || needs.approval.result == 'skipped')
+    environment: ${{ inputs.environment }}
+    
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets[format('AWS_ROLE_{0}', inputs.environment)] }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GH-Actions-Terraform-Apply
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Backup Terraform State
+        id: backup
+        run: |
+          chmod +x infrastructure/scripts/backup-state.sh
+          infrastructure/scripts/backup-state.sh ${{ inputs.environment }}
+        env:
+          BACKUP_BUCKET: ${{ secrets.TERRAFORM_BACKUP_BUCKET }}
+
+      - name: Terraform Init
+        run: |
+          terraform init \
+            -backend-config="environments/${{ inputs.environment }}/backend.hcl"
+        working-directory: infrastructure/terraform
+
+      - name: Download Plan Artifact (if exists)
+        id: download-plan
+        uses: dawidd6/action-download-artifact@v2
+        continue-on-error: true
+        with:
+          workflow: terraform-plan.yml
+          name: tfplan-${{ inputs.environment }}
+          path: infrastructure/terraform/
+          if_no_artifact_found: warn
+
+      - name: Terraform Apply
+        id: apply
+        run: |
+          if [ -f "tfplan-${{ inputs.environment }}.binary" ]; then
+            echo "Applying existing plan..."
+            terraform apply -auto-approve tfplan-${{ inputs.environment }}.binary
+          else
+            echo "No plan found, running fresh apply..."
+            terraform apply \
+              -var-file="environments/${{ inputs.environment }}/terraform.tfvars" \
+              -auto-approve
+          fi
+        working-directory: infrastructure/terraform
+
+      - name: Run Post-Apply Validation
+        id: validation
+        run: |
+          chmod +x infrastructure/scripts/post-apply-validation.sh
+          infrastructure/scripts/post-apply-validation.sh ${{ inputs.environment }}
+
+      - name: Run Regression Tests
+        id: regression
+        run: |
+          chmod +x infrastructure/scripts/regression-tests.sh
+          infrastructure/scripts/regression-tests.sh ${{ inputs.environment }}
+
+      - name: Notify Success
+        if: success()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `✅ Terraform Apply Success - ${context.payload.inputs.environment}`,
+              body: `Terraform apply completed successfully for **${context.payload.inputs.environment}**
+              
+              **Triggered by:** @${context.actor}
+              **Run ID:** ${context.runId}
+              **Validation:** ${{ steps.validation.outcome }}
+              **Regression Tests:** ${{ steps.regression.outcome }}
+              
+              View run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
+            });
+
+      - name: Rollback on Failure
+        if: failure()
+        run: |
+          echo "Apply failed, initiating rollback..."
+          chmod +x infrastructure/scripts/rollback.sh
+          infrastructure/scripts/rollback.sh ${{ inputs.environment }} ${{ steps.backup.outputs.backup_id }}
+
